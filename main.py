@@ -157,6 +157,15 @@ class App(tk.Tk):
             return
 
         self.session.df = df
+        # notify user that the CSV was read successfully
+        try:
+            rows = len(df)
+            cols = len(df.columns)
+        except Exception:
+            rows = "?"
+            cols = "?"
+        self._logger.info(f"CSV loaded: rows={rows}, cols={cols}, encoding={self.session.encoding}")
+        messagebox.showinfo("읽기 완료", f"CSV 읽기 완료: {rows}행, {cols}열\n인코딩: {self.session.encoding}")
         self.deiconify()  # show main window
 
         # Step 3: Show columns for selection
@@ -209,17 +218,23 @@ class App(tk.Tk):
         try:
             mask = self.session.df[col].str.contains(query, case=case, na=False, regex=False)
             head = self.session.df[mask].head(20)
+            total_matches = int(mask.sum())
+            total_all = len(self.session.df)
         except Exception as e:
             messagebox.showerror("필터 오류", f"필터링 중 오류: {e}")
             return
 
         # Table preview using Treeview for better readability
         win = tk.Toplevel(self)
-        win.title("미리보기 (상위 20행)")
+        win.title(f"미리보기 (상위 20행) — 일치 {total_matches}행")
         win.geometry("900x400")
 
         frame = tk.Frame(win)
         frame.pack(fill="both", expand=True)
+
+        # Small stats label
+        stats = tk.Label(win, text=f"일치: {total_matches}행 / 전체: {total_all}행")
+        stats.pack(anchor="w", padx=8, pady=(6, 0))
 
         cols = list(head.columns)
         tree = ttk.Treeview(frame, columns=cols, show="headings")
