@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# csv_extractor.py (reconstructed clean version)
+# csv_extractor.py (clean single-window version)
 import os
 import sys
 import tkinter as tk
@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import pandas as pd
+from drop import PkCleanser
 
 
 def detect_encoding(path: str, sample_size: int = 65536) -> str:
@@ -32,7 +33,7 @@ class Session:
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         # window
         self.title("CSV Extractor")
@@ -48,18 +49,19 @@ class App(tk.Tk):
             self._logger.addHandler(h)
             self._logger.setLevel(logging.DEBUG)
         self._logger.debug("App.__init__ start")
-        # session
+        # state
         self.session = Session()
         self.current_result: Optional[pd.DataFrame] = None
         self.stash: list[pd.DataFrame] = []
+        self.preview_win: Optional[tk.Toplevel] = None
+        self.last_dir: str = os.getcwd()
 
-        # UI: left controls
+        # left controls
         left = tk.Frame(self)
         left.pack(side="left", fill="y", padx=10, pady=10)
 
         self.column_label = tk.Label(left, text="1) 컬럼을 선택하세요")
         self.column_label.pack(anchor="w")
-
         self.list_frame = tk.Frame(left)
         self.list_frame.pack(fill="x", pady=(0, 6))
         self.column_list = tk.Listbox(self.list_frame, height=14, exportselection=False)
@@ -76,10 +78,8 @@ class App(tk.Tk):
         self.case_check = tk.Checkbutton(left, text="대소문자 구분", variable=self.case_var)
         self.case_check.pack(anchor="w", pady=(0, 12))
 
-        # bottom buttons area (three rows)
         bottom = tk.Frame(left)
         bottom.pack(fill="x")
-
         self.row1 = tk.Frame(bottom); self.row1.pack(fill="x", pady=(4,2))
         self.row2 = tk.Frame(bottom); self.row2.pack(fill="x", pady=2)
         self.row3 = tk.Frame(bottom); self.row3.pack(fill="x", pady=(2,4))
@@ -98,11 +98,13 @@ class App(tk.Tk):
         self.add_file_btn.pack(side="left", padx=4)
         self.export_stash_btn = tk.Button(self.row3, text="누적스택내보내기", command=self.export_stash_choose, state="disabled")
         self.export_stash_btn.pack(side="left", padx=4)
+        self.cleanse_btn = tk.Button(self.row3, text="스택클렌징(PK)", command=self.cleanse_stash_pk, state="disabled")
+        self.cleanse_btn.pack(side="left", padx=4)
 
         self.stash_label = tk.Label(left, text="임시저장: 0건, 총행: 0")
         self.stash_label.pack(anchor="e", pady=(8,0))
 
-        # right preview area
+        # right preview panel
         right = tk.Frame(self)
         right.pack(side="right", fill="both", expand=True, padx=10, pady=10)
         self.preview_tree = ttk.Treeview(right, show="headings")
@@ -113,7 +115,7 @@ class App(tk.Tk):
         vsb.pack(side="right", fill="y")
         hsb.pack(side="bottom", fill="x")
 
-        # start: ask file
+        # start
         self.after(50, self.pick_file)
 
     # ---------- helpers ----------
@@ -143,11 +145,13 @@ class App(tk.Tk):
             return None
 
     # ---------- actions ----------
-    def pick_file(self):
+    def pick_file(self) -> None:
+        # Use last directory if available
+        init_dir = self.last_dir if os.path.isdir(self.last_dir) else os.getcwd()
         path = filedialog.askopenfilename(
             parent=self,
             title="CSV 파일을 선택하세요",
-            initialdir=os.getcwd(),
+            initialdir=init_dir,
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")]
         )
         self._logger.debug(f"file dialog returned path: {path}")
@@ -158,7 +162,7 @@ class App(tk.Tk):
 
         # encoding candidates
         df = None
-        tried = []
+        tried: list[str] = []
         candidates = [detect_encoding(path)]
         for enc in ("cp949", "euc-kr", "utf-8", "utf-8-sig"):
             if enc not in candidates:
@@ -179,6 +183,11 @@ class App(tk.Tk):
 
         self.session.src_path = path
         self.session.df = df
+        # remember last dir
+        try:
+            self.last_dir = os.path.dirname(path) or self.last_dir
+        except Exception:
+            pass
 
         # populate columns
         self.column_list.delete(0, tk.END)
@@ -191,15 +200,21 @@ class App(tk.Tk):
         for b in (self.preview_btn, self.execute_btn, self.run_btn, self.stash_btn, self.add_file_btn):
             b.configure(state="normal")
         self.export_stash_btn.configure(state=("normal" if self.stash else "disabled"))
+        self.cleanse_btn.configure(state=("normal" if self.stash else "disabled"))
         self.title(f"CSV Extractor — {os.path.basename(path)}")
-
-        # show initial preview of top 20 rows (unfiltered)
+        # ensure single-window: close stray preview windows
+        try:
+            if self.preview_win is not None and self.preview_win.winfo_exists():
+                self.preview_win.destroy()
+        except Exception:
+            pass
+        self.preview_win = None
         self.show_in_right_preview(df.head(20))
 
-    def show_in_right_preview(self, df: pd.DataFrame):
+    def show_in_right_preview(self, df: pd.DataFrame) -> None:
         # clear
-        for col in self.preview_tree.get_children():
-            self.preview_tree.delete(col)
+        for col_id in self.preview_tree.get_children():
+            self.preview_tree.delete(col_id)
         self.preview_tree["columns"] = list(df.columns)
         for c in df.columns:
             self.preview_tree.heading(c, text=str(c))
@@ -211,23 +226,40 @@ class App(tk.Tk):
         for _, row in df.iterrows():
             self.preview_tree.insert("", "end", values=[str(row[c]) for c in df.columns])
 
-    def add_file(self):
-        path = filedialog.askopenfilename(parent=self, title="추가할 CSV 파일을 선택하세요", initialdir=os.getcwd(), filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
+    def add_file(self) -> None:
+        # Allow user to open another file and load it as the current session (keeps stash intact).
+        init_dir = self.last_dir if os.path.isdir(self.last_dir) else os.getcwd()
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="추가할 CSV 파일을 선택하세요",
+            initialdir=init_dir,
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
         if not path:
             return
-        # try read like pick_file
+
+        # Try read similar to pick_file with encoding detection and fallbacks
         df = None
-        tried = []
+        tried: list[str] = []
         candidates = [detect_encoding(path)]
         for enc in ("cp949", "euc-kr", "utf-8", "utf-8-sig"):
             if enc not in candidates:
                 candidates.append(enc)
+        chosen_enc = None
         for enc in candidates:
             try:
                 tried.append(enc)
-                tmp = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding=enc, engine="python")
+                tmp = pd.read_csv(
+                    path,
+                    dtype=str,
+                    keep_default_na=False,
+                    na_filter=False,
+                    encoding=enc,
+                    engine="python",
+                )
                 if tmp is not None and len(tmp.columns) > 0:
                     df = tmp
+                    chosen_enc = enc
                     break
             except Exception:
                 continue
@@ -235,11 +267,38 @@ class App(tk.Tk):
             messagebox.showerror("읽기 오류", f"파일을 읽을 수 없습니다. 시도한 인코딩: {', '.join(tried)}")
             return
 
-        # set session
+        # --- Header compatibility check with stash ---
+        if self.stash:
+            base_cols = list(self.stash[0].columns)
+            # Ensure all stash items share the same header
+            for sdf in self.stash[1:]:
+                if list(sdf.columns) != base_cols:
+                    messagebox.showerror(
+                        "스택 헤더 불일치",
+                        "임시저장(스택)된 결과들의 헤더가 서로 다릅니다.\n스택을 비운 뒤 다시 시도해 주세요.",
+                    )
+                    return
+            new_cols = list(df.columns)
+            if new_cols != base_cols:
+                messagebox.showerror(
+                    "헤더 불일치",
+                    "새 파일의 헤더가 스택 헤더와 다릅니다.\n\n"
+                    f"스택 헤더: {', '.join(map(str, base_cols))}\n"
+                    f"새 파일: {', '.join(map(str, new_cols))}\n\n"
+                    "파일 변경을 취소합니다.",
+                )
+                return
+
+        # Set session
         self.session.src_path = path
-        self.session.encoding = enc
+        self.session.encoding = chosen_enc or candidates[0]
         self.session.df = df
-        # update UI
+        try:
+            self.last_dir = os.path.dirname(path) or self.last_dir
+        except Exception:
+            pass
+
+        # Update UI
         self.column_list.delete(0, tk.END)
         for c in list(df.columns):
             self.column_list.insert(tk.END, c)
@@ -248,10 +307,29 @@ class App(tk.Tk):
         for b in (self.preview_btn, self.execute_btn, self.run_btn, self.stash_btn, self.add_file_btn):
             b.configure(state="normal")
         self.export_stash_btn.configure(state=("normal" if self.stash else "disabled"))
+        self.cleanse_btn.configure(state=("normal" if self.stash else "disabled"))
         self.title(f"CSV Extractor — {os.path.basename(path)}")
+
+        # Close any external preview window to avoid multiple windows lingering
+        try:
+            if self.preview_win is not None and self.preview_win.winfo_exists():
+                self.preview_win.destroy()
+        except Exception:
+            pass
+        self.preview_win = None
         self.show_in_right_preview(df.head(20))
 
-    def execute_selection(self):
+        # Confirmation alert and log
+        try:
+            rows, cols = len(df), len(df.columns)
+            self._logger.info(
+                f"file changed: {path} (rows={rows}, cols={cols}, enc={self.session.encoding})"
+            )
+            messagebox.showinfo("파일 로드 완료", f"{os.path.basename(path)}\n행: {rows}, 컬럼: {cols}")
+        except Exception:
+            pass
+
+    def execute_selection(self) -> None:
         df = self.get_filtered_df()
         if df is None:
             messagebox.showwarning("실행 실패", "유효한 선택/검색 결과가 없습니다.")
@@ -262,24 +340,35 @@ class App(tk.Tk):
         self.run_btn.configure(state="normal")
         self.stash_btn.configure(state="normal")
 
-    def preview(self):
+    def preview(self) -> None:
         df = self.get_filtered_df()
         if df is None:
             messagebox.showwarning("미리보기 실패", "유효한 추출 결과가 없습니다.")
             return
         total_matches = len(df)
         total_all = len(self.session.df) if self.session.df is not None else 0
+        # ensure only one preview window exists at a time
+        try:
+            if self.preview_win is not None and self.preview_win.winfo_exists():
+                self.preview_win.destroy()
+        except Exception:
+            pass
         win = tk.Toplevel(self)
+        self.preview_win = win
         win.title(f"미리보기 (상위 20행) — 일치 {total_matches}행")
         win.geometry("900x400")
-        frame = tk.Frame(win); frame.pack(fill="both", expand=True)
-        stats = tk.Label(win, text=f"일치: {total_matches}행 / 전체: {total_all}행"); stats.pack(anchor="w", padx=8, pady=(6, 0))
+        frame = tk.Frame(win)
+        frame.pack(fill="both", expand=True)
+        stats = tk.Label(win, text=f"일치: {total_matches}행 / 전체: {total_all}행")
+        stats.pack(anchor="w", padx=8, pady=(6, 0))
         cols = list(df.columns)
         tree = ttk.Treeview(frame, columns=cols, show="headings")
         vsb = tk.Scrollbar(frame, orient="vertical", command=tree.yview)
         hsb = tk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        vsb.pack(side="right", fill="y"); hsb.pack(side="bottom", fill="x"); tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        hsb.pack(side="bottom", fill="x")
+        tree.pack(side="left", fill="both", expand=True)
         for c in cols:
             tree.heading(c, text=str(c))
             try:
@@ -290,7 +379,7 @@ class App(tk.Tk):
         for _i, row in df.head(20).iterrows():
             tree.insert("", "end", values=[str(row[c]) for c in cols])
 
-    def save_current_csv(self, path: Optional[str] = None):
+    def save_current_csv(self, path: Optional[str] = None) -> None:
         if self.current_result is None:
             messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
             return
@@ -308,7 +397,7 @@ class App(tk.Tk):
             return
         messagebox.showinfo("완료", f"저장됨: {path}")
 
-    def save_current_excel(self, path: Optional[str] = None):
+    def save_current_excel(self, path: Optional[str] = None) -> None:
         if self.current_result is None:
             messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
             return
@@ -331,7 +420,7 @@ class App(tk.Tk):
             return
         messagebox.showinfo("완료", f"엑셀로 저장됨: {path}")
 
-    def stack_current(self):
+    def stack_current(self) -> None:
         if self.current_result is None:
             messagebox.showwarning("스택 실패", "실행으로 준비된 결과가 없습니다.")
             return
@@ -341,7 +430,7 @@ class App(tk.Tk):
         messagebox.showinfo("스택 완료", f"스택에 추가됨: 현재 스택 {len(self.stash)}건, 총행 {total_rows}")
         self.export_stash_btn.configure(state="normal")
 
-    def stash_current(self):
+    def stash_current(self) -> None:
         df = self.get_filtered_df()
         if df is None:
             messagebox.showwarning("임시저장 실패", "유효한 추출 결과가 없습니다.")
@@ -352,7 +441,7 @@ class App(tk.Tk):
         self._logger.info(f"stashed current result: items={len(self.stash)}, total_rows={total_rows}")
         self.export_stash_btn.configure(state="normal")
 
-    def export_stash(self):
+    def export_stash(self) -> None:
         if not self.stash:
             messagebox.showwarning("내보내기 실패", "임시저장된 결과가 없습니다.")
             return
@@ -369,8 +458,65 @@ class App(tk.Tk):
         self.stash.clear()
         self.stash_label.configure(text="임시저장: 0건, 총행: 0")
         self.export_stash_btn.configure(state="disabled")
+        self.cleanse_btn.configure(state="disabled")
 
-    def save_current_choose(self):
+    def cleanse_stash_pk(self) -> None:
+        if not self.stash:
+            messagebox.showwarning("클렌징", "스택이 비어 있습니다.")
+            return
+        try:
+            combined = pd.concat(self.stash, ignore_index=True)
+        except Exception as e:
+            messagebox.showerror("클렌징 실패", f"스택 병합 오류: {e}")
+            return
+
+        cleanser = PkCleanser()
+        try:
+            cleaned, conflicts_df, conflicts_rows, conflicts_keys = cleanser.cleanse_df(
+                combined,
+                key_cols=("고유번호", "기준연도", "기준월"),
+                snapshot_col="데이터기준일자",
+            )
+        except Exception as e:
+            messagebox.showerror("클렌징 실패", f"오류: {e}")
+            return
+
+        # Replace stash with single cleaned df
+        self.stash = [cleaned]
+        total_rows = len(cleaned)
+        self.stash_label.configure(text=f"임시저장: {len(self.stash)}건, 총행: {total_rows}")
+        self.export_stash_btn.configure(state="normal")
+        self.cleanse_btn.configure(state="normal")
+
+        # Offer to save conflicts if any
+        if conflicts_rows > 0:
+            save = messagebox.askyesno(
+                "클렌징 완료",
+                f"클렌징 완료: {total_rows}행\n충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개 발견.\n충돌 리포트를 저장하시겠습니까?",
+            )
+            if save:
+                out_path = filedialog.asksaveasfilename(
+                    parent=self,
+                    defaultextension=".csv",
+                    filetypes=[("CSV files", "*.csv")],
+                    title="충돌 리포트 저장 경로",
+                )
+                if out_path:
+                    try:
+                        conflicts_df.to_csv(out_path, index=False, encoding="utf-8-sig")
+                    except Exception as e:
+                        messagebox.showerror("저장 오류", f"충돌 리포트 저장 실패:\n{e}")
+                        return
+                    messagebox.showinfo("완료", f"충돌 리포트 저장됨:\n{out_path}")
+            else:
+                messagebox.showinfo(
+                    "클렌징 완료",
+                    f"클렌징 완료: {total_rows}행\n충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개",
+                )
+        else:
+            messagebox.showinfo("클렌징 완료", f"클렌징 완료: {total_rows}행 (충돌 없음)")
+
+    def save_current_choose(self) -> None:
         if self.current_result is None:
             messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
             return
@@ -380,7 +526,7 @@ class App(tk.Tk):
         else:
             self.save_current_excel()
 
-    def export_stash_choose(self):
+    def export_stash_choose(self) -> None:
         if not self.stash:
             messagebox.showwarning("내보내기 실패", "임시저장된 결과가 없습니다.")
             return
@@ -416,7 +562,7 @@ class App(tk.Tk):
         self.stash_label.configure(text="임시저장: 0건, 총행: 0")
         self.export_stash_btn.configure(state="disabled")
 
-    def save_as_excel(self):
+    def save_as_excel(self) -> None:
         try:
             import openpyxl
         except Exception:
@@ -447,12 +593,11 @@ class App(tk.Tk):
         messagebox.showinfo("완료", f"엑셀로 저장됨:\n{out_path}")
 
 
-def main():
+def main() -> None:
     try:
         app = App()
         app.mainloop()
     except tk.TclError:
-        # CLI fallback for non-GUI env
         print("GUI를 사용할 수 없어 CLI로 동작합니다.", file=sys.stderr)
         path = input("CSV 경로: ").strip('"')
         enc = detect_encoding(path)
@@ -462,372 +607,6 @@ def main():
         query = input("포함 검색어(빈칸=전체): ")
         case = input("대소문자 구분? (y/N): ").lower().startswith("y")
         mask = df[col].astype(str).str.contains(query, case=case, na=False, regex=False) if query else slice(None)
-        out_df = df[mask]
-        base, _ = os.path.splitext(path)
-        out_path = f"{base}_extracted.csv"
-        out_df.to_csv(out_path, index=False, encoding="utf-8-sig")
-        print(f"저장 완료: {out_path}")
-
-
-if __name__ == "__main__":
-    main()
-
-    def add_file(self):
-        """Allow user to open another file and load it as the current session (keeps stash intact)."""
-        self._logger.debug("add_file: opening dialog to add another CSV")
-        path = filedialog.askopenfilename(parent=self, title="추가할 CSV 파일을 선택하세요", initialdir=os.getcwd(), filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
-        if not path:
-            return
-        # read with same encoding fallback logic
-        df = None
-        tried = []
-        candidates = [detect_encoding(path)]
-        for enc in ("cp949", "euc-kr", "utf-8", "utf-8-sig"):
-            if enc not in candidates:
-                candidates.append(enc)
-        for enc in candidates:
-            try:
-                tried.append(enc)
-                tmp = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding=enc, engine="python")
-                if tmp is not None and len(tmp.columns) > 0:
-                    df = tmp
-                    break
-            except Exception:
-                continue
-
-        if df is None:
-            messagebox.showerror("읽기 오류", f"파일을 읽을 수 없습니다. 시도한 인코딩: {', '.join(tried)}")
-            return
-
-        # set session to new file (user works on this file next)
-        self.session.src_path = path
-        self.session.encoding = enc
-        self.session.df = df
-        # update UI column list
-        self.column_list.delete(0, tk.END)
-        for c in list(df.columns):
-            self.column_list.insert(tk.END, c)
-        self.column_list.selection_set(0)
-        self.preview_btn.configure(state="normal")
-        self.run_btn.configure(state="normal")
-        self.excel_btn.configure(state="normal")
-        self.add_file_btn.configure(state="normal")
-        self.stash_btn.configure(state="normal")
-        self.export_stash_btn.configure(state=("normal" if len(self.stash) > 0 else "disabled"))
-        self.execute_btn.configure(state="normal")
-        self.title(f"CSV Extractor — {os.path.basename(path)}")
-
-    def execute_selection(self):
-        """Execute the current selection and buffer the resulting DataFrame in memory."""
-        df = self.get_filtered_df()
-        if df is None:
-            messagebox.showwarning("실행 실패", "유효한 선택/검색 결과가 없습니다.")
-            return
-        self.current_result = df.copy()
-        n = len(self.current_result)
-        messagebox.showinfo("실행 완료", f"선택 결과 {n}행이 준비되었습니다.")
-        # enable save/stack buttons
-        self.run_btn.configure(state="normal")
-        self.excel_btn.configure(state="normal")
-        self.stash_btn.configure(state="normal")
-
-    def save_current_csv(self, path=None):
-        """Save the buffered current_result to CSV. If path omitted, ask user."""
-        if self.current_result is None:
-            messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
-            return
-        if not path:
-            src = self.session.src_path or "result"
-            base, _ = os.path.splitext(src)
-            default = f"{base}_current.csv"
-            path = filedialog.asksaveasfilename(parent=self, defaultextension=".csv", initialfile=default, filetypes=[("CSV files","*.csv")])
-            if not path:
-                return
-        try:
-            self.current_result.to_csv(path, index=False, encoding="utf-8-sig")
-        except Exception as e:
-            messagebox.showerror("저장 오류", f"저장 실패: {e}")
-            return
-        messagebox.showinfo("완료", f"저장됨: {path}")
-
-    def save_current_excel(self, path=None):
-        if self.current_result is None:
-            messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
-            return
-        try:
-            import openpyxl
-        except Exception:
-            messagebox.showerror("엑셀 저장 실패", "openpyxl가 설치되어 있지 않습니다. 'pip install openpyxl'을 실행해 주세요.")
-            return
-        if not path:
-            src = self.session.src_path or "result"
-            base, _ = os.path.splitext(src)
-            default = f"{base}_current.xlsx"
-            path = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx", initialfile=default, filetypes=[("Excel files","*.xlsx")])
-            if not path:
-                return
-        try:
-            self.current_result.to_excel(path, index=False, engine='openpyxl')
-        except Exception as e:
-            messagebox.showerror("저장 오류", f"엑셀 저장 실패: {e}")
-            return
-        messagebox.showinfo("완료", f"엑셀로 저장됨: {path}")
-
-    def stack_current(self):
-        if self.current_result is None:
-            messagebox.showwarning("스택 실패", "실행으로 준비된 결과가 없습니다.")
-            return
-        self.stash.append(self.current_result.copy())
-        total_rows = sum(len(x) for x in self.stash)
-        self.stash_label.configure(text=f"임시저장: {len(self.stash)}건, 총행: {total_rows}")
-        messagebox.showinfo("스택 완료", f"스택에 추가됨: 현재 스택 {len(self.stash)}건, 총행 {total_rows}")
-        self.export_stash_btn.configure(state="normal")
-
-    def stash_current(self):
-        """Push the current filtered result onto the stash (stack)."""
-        df = self.get_filtered_df()
-        if df is None:
-            messagebox.showwarning("임시저장 실패", "유효한 추출 결과가 없습니다.")
-            return
-        # store a copy to avoid mutation
-        self.stash.append(df.copy())
-        total_rows = sum(len(x) for x in self.stash)
-        self.stash_label.configure(text=f"임시저장: {len(self.stash)}건, 총행: {total_rows}")
-        self._logger.info(f"stashed current result: items={len(self.stash)}, total_rows={total_rows}")
-        self.export_stash_btn.configure(state="normal")
-
-    def export_stash(self):
-        """Export concatenated stash to a CSV file chosen by the user."""
-        if not self.stash:
-            messagebox.showwarning("내보내기 실패", "임시저장된 결과가 없습니다.")
-            return
-        # ask where to save
-        out_path = filedialog.asksaveasfilename(parent=self, defaultextension=".csv", filetypes=[("CSV files","*.csv")], title="누적 결과 저장 경로 선택")
-        if not out_path:
-            return
-        try:
-            combined = pd.concat(self.stash, ignore_index=True)
-            combined.to_csv(out_path, index=False, encoding="utf-8-sig")
-        except Exception as e:
-            messagebox.showerror("저장 오류", f"누적 결과 저장에 실패했습니다:\n{e}")
-            return
-        messagebox.showinfo("완료", f"누적 결과 저장됨:\n{out_path}")
-        # clear stash after successful export
-        self.stash.clear()
-        self.stash_label.configure(text="임시저장: 0건, 총행: 0")
-        self.export_stash_btn.configure(state="disabled")
-
-    def save_current_choose(self):
-        """Ask user whether to save current result as CSV or Excel, then call the appropriate saver."""
-        if self.current_result is None:
-            messagebox.showwarning("저장 실패", "실행으로 준비된 결과가 없습니다.")
-            return
-        choice = messagebox.askquestion("포맷 선택", "CSV로 저장하려면 예, Excel(xlsx)로 저장하려면 아니오를 누르세요.\n예=CSV / 아니오=Excel")
-        if choice == 'yes':
-            self.save_current_csv()
-        else:
-            self.save_current_excel()
-
-    def export_stash_choose(self):
-        """Ask user whether to export stash as CSV or Excel, then call exporter."""
-        if not self.stash:
-            messagebox.showwarning("내보내기 실패", "임시저장된 결과가 없습니다.")
-            return
-        choice = messagebox.askquestion("포맷 선택", "CSV로 내보내려면 예, Excel(xlsx)로 내보내려면 아니오를 누르세요.\n예=CSV / 아니오=Excel")
-        if choice == 'yes':
-            # reuse existing CSV exporter
-            out_path = filedialog.asksaveasfilename(parent=self, defaultextension=".csv", filetypes=[("CSV files","*.csv")], title="누적 결과 저장 경로 선택")
-            if not out_path:
-                return
-            try:
-                combined = pd.concat(self.stash, ignore_index=True)
-                combined.to_csv(out_path, index=False, encoding="utf-8-sig")
-            except Exception as e:
-                messagebox.showerror("저장 오류", f"누적 결과 저장에 실패했습니다:\n{e}")
-                return
-            messagebox.showinfo("완료", f"누적 결과 저장됨:\n{out_path}")
-        else:
-            try:
-                import openpyxl
-            except Exception:
-                messagebox.showerror("엑셀 내보내기 실패", "openpyxl가 설치되어 있지 않습니다. 'pip install openpyxl'을 실행해 주세요.")
-                return
-            out_path = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx", filetypes=[("Excel files","*.xlsx")], title="누적 결과 저장 경로 선택")
-            if not out_path:
-                return
-            try:
-                combined = pd.concat(self.stash, ignore_index=True)
-                combined.to_excel(out_path, index=False, engine='openpyxl')
-            except Exception as e:
-                messagebox.showerror("저장 오류", f"엑셀 저장 실패:\n{e}")
-                return
-            messagebox.showinfo("완료", f"엑셀로 저장됨:\n{out_path}")
-        # clear stash after successful export
-        self.stash.clear()
-        self.stash_label.configure(text="임시저장: 0건, 총행: 0")
-        self.export_stash_btn.configure(state="disabled")
-
-    def preview(self):
-        col = self.get_selected_column()
-        if not col:
-            messagebox.showwarning("선택 필요", "컬럼을 하나 선택하세요.")
-            return
-        query = self.query_entry.get()
-        case = bool(self.case_var.get())
-        try:
-            mask = self.session.df[col].str.contains(query, case=case, na=False, regex=False)
-            head = self.session.df[mask].head(20)
-            total_matches = int(mask.sum())
-            total_all = len(self.session.df)
-        except Exception as e:
-            messagebox.showerror("필터 오류", f"필터링 중 오류: {e}")
-            return
-
-        # Table preview using Treeview for better readability
-        win = tk.Toplevel(self)
-        win.title(f"미리보기 (상위 20행) — 일치 {total_matches}행")
-        win.geometry("900x400")
-
-        frame = tk.Frame(win)
-        frame.pack(fill="both", expand=True)
-
-        # Small stats label
-        stats = tk.Label(win, text=f"일치: {total_matches}행 / 전체: {total_all}행")
-        stats.pack(anchor="w", padx=8, pady=(6, 0))
-
-        cols = list(head.columns)
-        tree = ttk.Treeview(frame, columns=cols, show="headings")
-
-        # Scrollbars
-        vsb = tk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        hsb = tk.Scrollbar(frame, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-
-        vsb.pack(side="right", fill="y")
-        hsb.pack(side="bottom", fill="x")
-        tree.pack(side="left", fill="both", expand=True)
-
-        # Headings and column widths
-        for c in cols:
-            tree.heading(c, text=str(c))
-            # estimate width from content and header
-            try:
-                maxlen = max([len(str(x)) for x in head[c].astype(str).tolist()] + [len(str(c))])
-            except Exception:
-                maxlen = len(str(c))
-            tree.column(c, width=min(max(80, maxlen * 7), 500), anchor="w")
-
-        # Insert rows
-        for _idx, row in head.iterrows():
-            vals = [str(row[c]) for c in cols]
-            tree.insert("", "end", values=vals)
-
-    def extract_and_save(self):
-        col = self.get_selected_column()
-        if not col:
-            messagebox.showwarning("선택 필요", "컬럼을 하나 선택하세요.")
-            return
-        query = self.query_entry.get()
-        if query == "":
-            if not messagebox.askyesno("확인", "검색어가 비어 있습니다. 전체 행을 저장할까요?"):
-                return
-
-        case = bool(self.case_var.get())
-        try:
-            mask = self.session.df[col].str.contains(query, case=case, na=False, regex=False)
-            out_df = self.session.df[mask] if query != "" else self.session.df
-        except Exception as e:
-            messagebox.showerror("필터 오류", f"필터링 중 오류: {e}")
-            return
-
-        src = self.session.src_path
-        base, ext = os.path.splitext(src)
-        out_path = f"{base}_extracted.csv"  # Step 5: auto name
-
-        # If file exists, ask user whether to overwrite; otherwise find a new name
-        if os.path.exists(out_path):
-            overwrite = messagebox.askyesno(
-                "파일 존재",
-                f"'{out_path}' 파일이 이미 존재합니다.\n덮어쓰시겠습니까?\n아니오를 선택하면 새 이름으로 저장합니다."
-            )
-            if not overwrite:
-                i = 1
-                while True:
-                    candidate = f"{base}_extracted_{i}.csv"
-                    if not os.path.exists(candidate):
-                        out_path = candidate
-                        break
-                    i += 1
-
-        try:
-            # 저장 시에도 최대한 안전하게: utf-8-sig는 엑셀 호환이 좋음
-            out_df.to_csv(out_path, index=False, encoding="utf-8-sig")
-        except Exception as e:
-            messagebox.showerror("저장 오류", f"저장에 실패했습니다:\n{e}")
-            return
-
-        messagebox.showinfo("완료", f"추출 결과 저장됨:\n{out_path}")
-
-    def save_as_excel(self):
-        # Export same selection as Excel (.xlsx)
-        try:
-            import openpyxl  # ensure engine available
-        except Exception:
-            messagebox.showerror("엑셀 저장 실패", "openpyxl가 설치되어 있지 않습니다. 'pip install openpyxl'을 실행해 주세요.")
-            return
-
-        col = self.get_selected_column()
-        if not col:
-            messagebox.showwarning("선택 필요", "컬럼을 하나 선택하세요.")
-            return
-        query = self.query_entry.get()
-        case = bool(self.case_var.get())
-        try:
-            mask = self.session.df[col].str.contains(query, case=case, na=False, regex=False)
-            out_df = self.session.df[mask] if query != "" else self.session.df
-        except Exception as e:
-            messagebox.showerror("필터 오류", f"필터링 중 오류: {e}")
-            return
-
-        src = self.session.src_path
-        base, _ = os.path.splitext(src)
-        out_path = f"{base}_extracted.xlsx"
-
-        if os.path.exists(out_path):
-            overwrite = messagebox.askyesno("파일 존재", f"'{out_path}' 파일이 이미 존재합니다. 덮어쓰시겠습니까?")
-            if not overwrite:
-                i = 1
-                while True:
-                    candidate = f"{base}_extracted_{i}.xlsx"
-                    if not os.path.exists(candidate):
-                        out_path = candidate
-                        break
-                    i += 1
-
-        try:
-            out_df.to_excel(out_path, index=False, engine='openpyxl')
-        except Exception as e:
-            messagebox.showerror("엑셀 저장 실패", f"저장 중 오류: {e}")
-            return
-
-        messagebox.showinfo("완료", f"엑셀로 저장됨:\n{out_path}")
-
-
-def main():
-    try:
-        app = App()
-        app.mainloop()
-    except tk.TclError:
-        # GUI 불가 환경에서 간단한 CLI 폴백
-        print("GUI를 사용할 수 없어 CLI로 동작합니다.", file=sys.stderr)
-        path = input("CSV 경로: ").strip('"')
-        enc = detect_encoding(path)
-        df = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding=enc, engine="python")
-        print("컬럼 목록:", ", ".join(df.columns))
-        col = input("선택할 컬럼명: ").strip()
-        query = input("포함 검색어(빈칸=전체): ")
-        case = input("대소문자 구분? (y/N): ").lower().startswith("y")
-        mask = df[col].str.contains(query, case=case, na=False, regex=False) if query else slice(None)
         out_df = df[mask]
         base, _ = os.path.splitext(path)
         out_path = f"{base}_extracted.csv"
