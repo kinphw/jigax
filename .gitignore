@@ -1,0 +1,61 @@
+# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# Local environment variables
+.env
+local_settings.py
+
+# Logs
+logs/
+*.log
+
+# Editor and IDE
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Test and coverage
+.pytest_cache/
+coverage.xml
+htmlcov/
+.coverage
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+# Notebook checkpoints
+.ipynb_checkpoints
+
+# Database files
+*.sqlite3
+
+# Ignore exported/generated data created by the app (keep original/raw data)
+*_extracted*.csv
+*_extracted*.xlsx
+
+# Ignore user-specific or local-only files
+*.log
+*.bak
+
+# Keep raw/ in repo (if you want to ignore raw data, uncomment the next line)
+raw/
