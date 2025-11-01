@@ -57,15 +57,14 @@ def cleanse_pk(
     if missing:
         raise ValueError(f"필수 컬럼 누락: {missing}")
 
-    # 스냅샷 컬럼 제거 후 중복 제거
-    cols_wo_snapshot = [c for c in df.columns if c != snapshot_col]
-    df_wo = df[cols_wo_snapshot].copy()
-    cleaned = df_wo.drop_duplicates().reset_index(drop=True)
-
-    # 여전히 동일 PK가 중복인지 검사(= 스냅샷 외 컬럼이 일치하지 않는 경우)
-    dup_key_mask = cleaned.duplicated(subset=[id_col, year_col, month_col], keep=False)
-    conflicts_df = cleaned[dup_key_mask].copy().sort_values([id_col, year_col, month_col])
-    conflicts_keys = 0 if conflicts_df.empty else conflicts_df.groupby([id_col, year_col, month_col]).ngroups
+    # DataFrame-based cleanse with month normalization
+    cleanser = PkCleanser()
+    cleaned, conflicts_df, _conflicts_rows, conflicts_keys = cleanser.cleanse_df(
+        df,
+        key_cols=(id_col, year_col, month_col),
+        snapshot_col=snapshot_col,
+    )
+    conflicts_rows = len(conflicts_df)
 
     # 출력 경로
     base, _ = os.path.splitext(input_path)
@@ -75,7 +74,7 @@ def cleanse_pk(
         # 충돌 없으면 리포트 생략
         conflicts_count = 0
     else:
-        conflicts_count = len(conflicts_df)
+        conflicts_count = conflicts_rows
         if not conflict_report_path:
             conflict_report_path = f"{base}_conflicts.csv"
         conflicts_df.to_csv(conflict_report_path, index=False, encoding="utf-8-sig")
@@ -94,6 +93,16 @@ class PkCleanser:
     - Detects remaining PK duplicates as conflicts (where non-snapshot columns differ)
     """
 
+    @staticmethod
+    def _normalize_month(s: pd.Series) -> pd.Series:
+        """Normalize month-like strings such as '01', '1', '07', '7' -> integer 1..12 (nullable)."""
+        # Keep only digits and optional minus sign, strip, convert to numeric
+        out = pd.to_numeric(
+            s.astype(str).str.strip().str.replace(r"[^0-9\-]", "", regex=True),
+            errors="coerce",
+        ).astype("Int64")
+        return out
+
     def cleanse_df(
         self,
         df: pd.DataFrame,
@@ -107,9 +116,14 @@ class PkCleanser:
         if missing:
             raise ValueError(f"필수 컬럼 누락: {missing}")
 
+        # Work on a copy and normalize the month column to numeric (01,1 -> 1 etc.)
+        df_wo = df.copy()
+        if month_col in df_wo.columns:
+            df_wo[month_col] = self._normalize_month(df_wo[month_col])
+
         # Drop snapshot column if present, then drop exact duplicates
-        cols_wo_snapshot = [c for c in df.columns if c != snapshot_col]
-        df_wo = df[cols_wo_snapshot].copy()
+        cols_wo_snapshot = [c for c in df_wo.columns if c != snapshot_col]
+        df_wo = df_wo[cols_wo_snapshot]
         cleaned = df_wo.drop_duplicates().reset_index(drop=True)
 
         # Conflicts: same PK still appears multiple times
@@ -119,6 +133,7 @@ class PkCleanser:
         conflicts_keys = 0 if conflicts_df.empty else conflicts_df.groupby([id_col, year_col, month_col]).ngroups
 
         return cleaned, conflicts_df, conflicts_rows, conflicts_keys
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
