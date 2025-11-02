@@ -483,7 +483,9 @@ class App(tk.Tk):
 
         # Replace stash with single cleaned df
         self.stash = [cleaned]
+        before_rows = len(combined)
         total_rows = len(cleaned)
+        reduced = max(0, before_rows - total_rows)
         self.stash_label.configure(text=f"임시저장: {len(self.stash)}건, 총행: {total_rows}")
         self.export_stash_btn.configure(state="normal")
         self.cleanse_btn.configure(state="normal")
@@ -492,7 +494,12 @@ class App(tk.Tk):
         if conflicts_rows > 0:
             save = messagebox.askyesno(
                 "클렌징 완료",
-                f"클렌징 완료: {total_rows}행\n충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개 발견.\n충돌 리포트를 저장하시겠습니까?",
+                (
+                    f"클렌징 완료\n"
+                    f"총행: {before_rows} → {total_rows} (−{reduced})\n"
+                    f"충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개 발견.\n"
+                    "충돌 리포트를 저장하시겠습니까?"
+                ),
             )
             if save:
                 out_path = filedialog.asksaveasfilename(
@@ -511,10 +518,17 @@ class App(tk.Tk):
             else:
                 messagebox.showinfo(
                     "클렌징 완료",
-                    f"클렌징 완료: {total_rows}행\n충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개",
+                    (
+                        f"클렌징 완료\n"
+                        f"총행: {before_rows} → {total_rows} (−{reduced})\n"
+                        f"충돌행 {conflicts_rows}행, 충돌키 {conflicts_keys}개"
+                    ),
                 )
         else:
-            messagebox.showinfo("클렌징 완료", f"클렌징 완료: {total_rows}행 (충돌 없음)")
+            messagebox.showinfo(
+                "클렌징 완료",
+                f"클렌징 완료\n총행: {before_rows} → {total_rows} (−{reduced})\n충돌 없음",
+            )
 
     def save_current_choose(self) -> None:
         if self.current_result is None:
