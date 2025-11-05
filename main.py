@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 import logging
 from pathlib import Path
+import io
 
 import pandas as pd
 from drop import PkCleanser
@@ -118,6 +119,127 @@ class App(tk.Tk):
         # start
         self.after(50, self.pick_file)
 
+    # ---------- progress helpers ----------
+    def _open_progress(self, title: str) -> None:
+        try:
+            win = tk.Toplevel(self)
+            win.title(title)
+            win.geometry("380x110")
+            win.transient(self)
+            win.grab_set()
+            frame = tk.Frame(win)
+            frame.pack(fill="both", expand=True, padx=12, pady=12)
+            lbl = tk.Label(frame, text="0%")
+            lbl.pack(anchor="w", pady=(0, 6))
+            p = ttk.Progressbar(frame, orient="horizontal", mode="determinate", length=340, maximum=100)
+            p.pack(fill="x")
+            self._progress_win = win
+            self._progress_bar = p
+            self._progress_lbl = lbl
+            self._progress_percent = 0
+            self._progress_text = "0%"
+            self._progress_done = False
+            self._progress_error = None
+            self.update_idletasks()
+        except Exception:
+            self._progress_win = None
+            self._progress_bar = None
+            self._progress_lbl = None
+            self._progress_percent = 0
+            self._progress_text = "0%"
+            self._progress_done = False
+            self._progress_error = None
+
+    def _update_progress(self, percent: int, text: str | None = None) -> None:
+        self._progress_percent = percent
+        if text is not None:
+            self._progress_text = text
+        # 실제 위젯 갱신은 _progress_poll에서 처리
+    def _progress_poll(self):
+        # 주기적으로 진행률을 갱신
+        try:
+            if self._progress_bar is not None:
+                self._progress_bar['value'] = max(0, min(100, int(self._progress_percent)))
+            if self._progress_lbl is not None:
+                self._progress_lbl.configure(text=self._progress_text)
+            self.update_idletasks()
+        except Exception:
+            pass
+        if getattr(self, '_progress_done', False):
+            self._close_progress()
+            if self._progress_error:
+                messagebox.showerror("읽기 오류", f"파일 읽기 중 오류 발생: {self._progress_error}")
+        else:
+            self.after(100, self._progress_poll)
+
+    def _close_progress(self) -> None:
+        try:
+            if getattr(self, '_progress_win', None) is not None and self._progress_win.winfo_exists():
+                self._progress_win.grab_release()
+                self._progress_win.destroy()
+        except Exception:
+            pass
+        self._progress_win = None
+        self._progress_bar = None
+        self._progress_lbl = None
+
+    def _read_csv_with_progress(self, path: str, enc: str, chunksize: int = 100_000) -> pd.DataFrame:
+        """Read CSV in chunks and show a determinate progress window based on bytes read. (threaded)"""
+        import threading
+        total = 0
+        try:
+            total = os.path.getsize(path)
+        except Exception:
+            total = 0
+
+        # For very small files, fall back to single shot
+        if not total or total < 8 * 1024 * 1024:  # < 8MB
+            return pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding=enc, engine="python")
+
+        self._open_progress("파일 읽는 중...")
+        df_list: list[pd.DataFrame] = []
+        self._progress_done = False
+        self._progress_error = None
+
+        def worker():
+            try:
+                with open(path, "rb") as fb:
+                    text_stream = io.TextIOWrapper(fb, encoding=enc, newline="")
+                    reader = pd.read_csv(
+                        text_stream,
+                        dtype=str,
+                        keep_default_na=False,
+                        na_filter=False,
+                        engine="python",
+                        chunksize=chunksize,
+                    )
+                    for chunk in reader:
+                        df_list.append(chunk)
+                        try:
+                            bytes_read = fb.tell()
+                            percent = int(bytes_read * 100 / total) if total else 0
+                            mb_read = bytes_read / (1024 * 1024)
+                            mb_total = total / (1024 * 1024)
+                            self._update_progress(percent, f"{percent}%  ({mb_read:.1f}MB / {mb_total:.1f}MB)")
+                        except Exception:
+                            pass
+                self._progress_done = True
+            except Exception as e:
+                self._progress_error = str(e)
+                self._progress_done = True
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.after(100, self._progress_poll)
+        # 메인 루프를 잠시 돌려서 진행바가 갱신되도록 함
+        while not getattr(self, '_progress_done', False):
+            self.update()
+        if self._progress_error:
+            raise RuntimeError(self._progress_error)
+        if not df_list:
+            return pd.DataFrame()
+        return pd.concat(df_list, ignore_index=True)
+
     # ---------- helpers ----------
     def get_selected_column(self) -> Optional[str]:
         try:
@@ -170,7 +292,7 @@ class App(tk.Tk):
         for enc in candidates:
             try:
                 tried.append(enc)
-                tmp = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding=enc, engine="python")
+                tmp = self._read_csv_with_progress(path, enc)
                 if tmp is not None and len(tmp.columns) > 0:
                     df = tmp
                     self.session.encoding = enc
@@ -249,14 +371,7 @@ class App(tk.Tk):
         for enc in candidates:
             try:
                 tried.append(enc)
-                tmp = pd.read_csv(
-                    path,
-                    dtype=str,
-                    keep_default_na=False,
-                    na_filter=False,
-                    encoding=enc,
-                    engine="python",
-                )
+                tmp = self._read_csv_with_progress(path, enc)
                 if tmp is not None and len(tmp.columns) > 0:
                     df = tmp
                     chosen_enc = enc

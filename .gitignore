@@ -58,5 +58,4 @@ pip-wheel-metadata/
 *.bak
 
 # Keep raw/ in repo (if you want to ignore raw data, uncomment the next line)
-raw/
-raw2/
+raw*/
